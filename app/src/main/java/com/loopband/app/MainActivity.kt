@@ -1,7 +1,9 @@
 package com.loopband.app
 
 import android.Manifest
-import android.content.pm.PackageManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -22,18 +24,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
@@ -44,6 +52,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -57,10 +66,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import com.loopband.app.ble.BandBackgroundService
 import com.loopband.app.ble.ConnectionState
 import com.loopband.app.ble.ProbeUiState
 import com.loopband.app.ble.VeepooProbeManager
@@ -150,18 +160,19 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
     }
 
     var hasPermissions by remember {
-        mutableStateOf(
-            requiredPermissions.all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
-        )
+        mutableStateOf(LoopBandApp.hasBleConnectPermission(context))
+    }
+
+    var pendingCrashTrace by remember {
+        mutableStateOf(LoopBandApp.getLastCrash(context))
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        hasPermissions = result.values.all { it }
+    ) {
+        hasPermissions = LoopBandApp.hasBleConnectPermission(context)
         if (hasPermissions) {
+            BandBackgroundService.startIfEnabled(context)
             probeManager.startScan()
         } else {
             Toast.makeText(context, "Bluetooth permissions are required to connect.", Toast.LENGTH_LONG).show()
@@ -355,6 +366,44 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
             prefs = state.widgetPrefs,
             onSave = { probeManager.saveHomeWidgetPrefs(it) },
             onDismiss = { showCustomizeWidgets = false }
+        )
+    }
+
+    pendingCrashTrace?.let { trace ->
+        AlertDialog(
+            onDismissRequest = {
+                LoopBandApp.clearLastCrash(context)
+                pendingCrashTrace = null
+            },
+            containerColor = WhoopCard,
+            title = { Text("Previous Crash Log", color = WhoopRed, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
+                    Text(trace, color = Color(0xFFCBD5E1), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("Crash Log", trace))
+                        Toast.makeText(context, "Crash log copied!", Toast.LENGTH_SHORT).show()
+                        LoopBandApp.clearLastCrash(context)
+                        pendingCrashTrace = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WhoopCyan, contentColor = Color.Black)
+                ) {
+                    Text("Copy & Dismiss", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    LoopBandApp.clearLastCrash(context)
+                    pendingCrashTrace = null
+                }) {
+                    Text("Dismiss", color = WhoopTextMuted)
+                }
+            }
         )
     }
 }

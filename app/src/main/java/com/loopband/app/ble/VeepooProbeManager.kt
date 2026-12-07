@@ -266,8 +266,12 @@ class VeepooProbeManager(
     private fun bootstrapOnStart() {
         scope.launch {
             val minSplashWait = launch { delay(950L) }
-            if (supabase.loadConfig().isConfigured) {
-                loadCloudAnalyticsSuspend()
+            runCatching {
+                if (supabase.loadConfig().isConfigured) {
+                    loadCloudAnalyticsSuspend()
+                }
+            }.onFailure { err ->
+                log("Startup cloud check skipped: ${err.message}")
             }
             minSplashWait.join()
             _state.update { it.copy(isInitialBootLoading = false) }
@@ -372,25 +376,30 @@ class VeepooProbeManager(
         val preferredMac = _state.value.connectedMac
         val datasetRes = supabase.fetchCloudDataset(preferredMac)
         datasetRes.onSuccess { ds ->
-            lastDataset = ds
-            val snap = WhoopAnalyticsEngine.compute(ds, _state.value.profile)
-            val summary = supabase.fetchCloudSummary().getOrElse { _state.value.cloudSummary }
-            _state.update { current ->
-                val chosenDate = if (current.selectedDate.isNotBlank() && snap.history.any { it.date == current.selectedDate }) {
-                    current.selectedDate
-                } else {
-                    snap.today.date
+            val snapRes = runCatching { WhoopAnalyticsEngine.compute(ds, _state.value.profile) }
+            snapRes.onSuccess { snap ->
+                lastDataset = ds
+                val summary = supabase.fetchCloudSummary().getOrElse { _state.value.cloudSummary }
+                _state.update { current ->
+                    val chosenDate = if (current.selectedDate.isNotBlank() && snap.history.any { it.date == current.selectedDate }) {
+                        current.selectedDate
+                    } else {
+                        snap.today.date
+                    }
+                    current.copy(
+                        isLoadingCloud = false,
+                        cloudTestStatus = "Synced",
+                        cloudSummary = summary,
+                        analytics = snap,
+                        selectedDate = chosenDate
+                    )
                 }
-                current.copy(
-                    isLoadingCloud = false,
-                    cloudTestStatus = "Synced",
-                    cloudSummary = summary,
-                    analytics = snap,
-                    selectedDate = chosenDate
-                )
-            }
-            if (ds.activeMac.isNotBlank() && !ds.missingNewTables) {
-                supabase.upsertDailyScores(WhoopAnalyticsEngine.toDailyScoreDtos(ds.activeMac, snap.history))
+                if (ds.activeMac.isNotBlank() && !ds.missingNewTables) {
+                    supabase.upsertDailyScores(WhoopAnalyticsEngine.toDailyScoreDtos(ds.activeMac, snap.history))
+                }
+            }.onFailure { err ->
+                log("Analytics compute error: ${err.message}")
+                _state.update { it.copy(isLoadingCloud = false) }
             }
         }.onFailure { err ->
             log("Cloud fetch error: ${err.message}")
@@ -643,15 +652,23 @@ class VeepooProbeManager(
     }
 
     fun reconnectLastDeviceIfPossible() {
+        if (!com.loopband.app.LoopBandApp.hasBleConnectPermission(appContext)) return
+        if (!com.loopband.app.LoopBandApp.isBluetoothEnabled(appContext)) return
         val lastMac = supabase.getLastMac()
         val lastName = supabase.getLastName().ifBlank { "E500" }
         if (lastMac.isNotBlank() && _state.value.connectionState == ConnectionState.DISCONNECTED) {
             log("Passive reconnect to $lastName ($lastMac)...")
-            connect(lastMac, lastName)
+            runCatching { connect(lastMac, lastName) }.onFailure { err ->
+                log("Reconnect skipped: ${err.message}")
+            }
         }
     }
 
     fun connect(mac: String, name: String) {
+        if (!com.loopband.app.LoopBandApp.hasBleConnectPermission(appContext)) {
+            log("Bluetooth permission required before connecting.")
+            return
+        }
         stopScan()
         supabase.saveLastDevice(mac, name)
         log("Connecting to $name ($mac)...")

@@ -636,7 +636,7 @@ class SupabaseClient(context: Context) {
                     otherMin = o.optInt("other_min"),
                     wakeCount = o.optInt("wake_count"),
                     sleepQuality = o.optInt("sleep_quality"),
-                    sleepLine = o.optString("sleep_line")
+                    sleepLine = o.optCleanString("sleep_line")
                 )
             }
 
@@ -648,7 +648,7 @@ class SupabaseClient(context: Context) {
                     date = o.optString("date"),
                     hrvValue = o.optInt("hrv_value"),
                     dayScore = o.optInt("day_score"),
-                    ratesCsv = o.optString("rates_csv"),
+                    ratesCsv = o.optCleanString("rates_csv"),
                     tempOne = o.optInt("temp_one")
                 )
             }
@@ -884,6 +884,10 @@ class SupabaseClient(context: Context) {
             .header("apikey", cfg.anonKey)
             .header("Authorization", "Bearer ${cfg.anonKey}")
             .header("Content-Type", "application/json")
+    }
+
+    private fun JSONObject.optCleanString(key: String): String {
+        return if (isNull(key)) "" else optString(key, "")
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
