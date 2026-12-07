@@ -102,6 +102,32 @@ class WhoopAnalyticsEngineTest {
         assertEquals(1, snapshot.strengthPrs.size)
         assertEquals("Bench Press", snapshot.strengthPrs.first().exerciseName)
         assertTrue(snapshot.strengthPrs.first().suggestion.contains("82.5"))
+        assertTrue("Expected streak >= 1", snapshot.streakDays >= 1)
+        assertTrue("Expected non-empty HR timeline", day.hourlyHrTimeline.isNotEmpty())
+        assertTrue("Expected green day in weeklyPlan", snapshot.weeklyPlan.greenRecoveryDays >= 1)
+        assertTrue("Expected sleepEfficiencyPct > 0", day.sleepEfficiencyPct > 0)
+
+        val coachRecAnswer = WhoopAnalyticsEngine.answerCoachQuestion("Why is my recovery today?", snapshot)
+        assertTrue(coachRecAnswer.contains("Recovery"))
+        val coachHrvAnswer = WhoopAnalyticsEngine.answerCoachQuestion("Which habit improves my HRV?", snapshot)
+        assertTrue(coachHrvAnswer.contains("HRV"))
+    }
+
+    @Test
+    fun fallsBackToBaseTemperatureWhenSkinTempZero() {
+        val mac = "A6:3E:99:B5:27:54"
+        val date = "2026-12-07"
+        val snapshot = WhoopAnalyticsEngine.compute(
+            CloudDataset(
+                activeMac = mac,
+                temperatureSamples = listOf(
+                    TemperatureSampleDto(mac, "$date 05:00:00", date, temperatureC = 0.0, baseTemperatureC = 36.6)
+                )
+            ),
+            UserProfileSettings()
+        )
+        val day = snapshot.history.first { it.date == date }
+        assertEquals(36.6, day.skinTempC, 0.05)
     }
 
     @Test

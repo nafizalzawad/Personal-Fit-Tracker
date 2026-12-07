@@ -109,9 +109,20 @@ fun DeviceTab(
                         )
                     }
                 } else {
-                    InfoRow("Device", "${state.connectedName} (${state.connectedMac})", Color.White)
-                    InfoRow("Device # / FW", "${state.deviceNumber} • ${state.firmwareVersion}", WhoopCyan)
-                    InfoRow("Battery", state.batteryPercent?.let { "$it%" } ?: "-", WhoopGreen)
+                    InfoRow("Device", "${state.connectedName} (${state.connectedMac})", WhoopTextPrimary)
+                    InfoRow("Device # / FW", "${state.deviceNumber} • ${state.firmwareVersion}", StrainBlue)
+                    val batteryText = when {
+                        state.isCharging && state.batteryPowerModel == 3 -> "⚡ ${state.batteryPercent ?: 100}% • Charged on Dock"
+                        state.isCharging -> "⚡ ${state.batteryPercent ?: 0}% • Charging"
+                        state.batteryPercent != null -> "${state.batteryPercent}% • On Wrist"
+                        else -> "Reading battery..."
+                    }
+                    val batteryColor = when {
+                        state.isCharging -> RecoveryGreen
+                        (state.batteryPercent ?: 100) <= 20 -> RecoveryYellow
+                        else -> WhoopTextPrimary
+                    }
+                    InfoRow("Battery & Power", batteryText, batteryColor)
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
                         onClick = onSyncAllToCloud,

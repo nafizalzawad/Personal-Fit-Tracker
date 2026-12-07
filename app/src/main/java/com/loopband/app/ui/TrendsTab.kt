@@ -1,188 +1,304 @@
 package com.loopband.app.ui
 
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.SelfImprovement
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.loopband.app.analytics.AnalyticsSnapshot
 import com.loopband.app.analytics.DailyAnalytics
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TrendsTab(
     snapshot: AnalyticsSnapshot,
     day: DailyAnalytics,
+    liveHrBpm: Int?,
     isRefreshing: Boolean,
-    onPullRefresh: () -> Unit
+    onPullRefresh: () -> Unit,
+    onOpenBreathwork: () -> Unit,
+    onBuildExportJson: () -> String
 ) {
-    val recent = snapshot.history.take(7)
+    val context = LocalContext.current
+    val refreshState = rememberPullToRefreshState()
+    var windowDays by remember { mutableIntStateOf(7) }
+    val slice = remember(snapshot.history, windowDays) {
+        snapshot.history.take(windowDays)
+    }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onPullRefresh,
-        modifier = Modifier.fillMaxSize()
+        state = refreshState,
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = refreshState,
+                isRefreshing = isRefreshing,
+                containerColor = WhoopSurfaceElevated,
+                color = RecoveryGreen,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+        },
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WhoopCanvas)
     ) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .background(WhoopCanvas),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            item { Spacer(modifier = Modifier.height(2.dp)) }
+            // 1. WHOOP Health Monitor Vitals Checklist
+            item {
+                WhoopSectionCard(
+                    title = "HEALTH MONITOR",
+                    trailing = {
+                        Text(
+                            text = "VS BASELINE",
+                            color = WhoopTextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        )
+                    }
+                ) {
+                    HealthCheckRow(
+                        label = "Live Heart Rate",
+                        valueText = liveHrBpm?.let { "$it bpm" } ?: if (day.avgHrBpm > 0) "Avg ${day.avgHrBpm} bpm" else "--",
+                        rangeText = "Resting base ${snapshot.baselineRhr.roundToInt()} bpm",
+                        inRange = (liveHrBpm ?: day.avgHrBpm) in 45..110,
+                        hasData = (liveHrBpm ?: day.avgHrBpm) > 0
+                    )
+                    HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline, modifier = Modifier.padding(vertical = 8.dp))
 
-            // Healthspan / Pace of Aging (Whoop 5.0 flagship)
+                    HealthCheckRow(
+                        label = "Resting Heart Rate",
+                        valueText = if (day.rhrBpm > 0) "${day.rhrBpm} bpm" else "--",
+                        rangeText = "Typical ${snapshot.baselineRhr.roundToInt() - 4}–${snapshot.baselineRhr.roundToInt() + 4} bpm",
+                        inRange = abs(day.rhrBpm - snapshot.baselineRhr) <= 5.0,
+                        hasData = day.rhrBpm > 0
+                    )
+                    HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline, modifier = Modifier.padding(vertical = 8.dp))
+
+                    HealthCheckRow(
+                        label = "HRV",
+                        valueText = if (day.hrvMs > 0) "${day.hrvMs} ms" else "--",
+                        rangeText = "Baseline ${snapshot.baselineHrv.roundToInt()} ms",
+                        inRange = day.hrvMs >= snapshot.baselineHrv * 0.88,
+                        hasData = day.hrvMs > 0
+                    )
+                    HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline, modifier = Modifier.padding(vertical = 8.dp))
+
+                    HealthCheckRow(
+                        label = "Respiratory Rate",
+                        valueText = if (day.respRate > 0) String.format(Locale.US, "%.1f rpm", day.respRate) else "--",
+                        rangeText = String.format(Locale.US, "Baseline %.1f rpm", snapshot.baselineRespRate),
+                        inRange = abs(day.respRate - snapshot.baselineRespRate) <= 2.2,
+                        hasData = day.respRate > 0
+                    )
+                    HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline, modifier = Modifier.padding(vertical = 8.dp))
+
+                    HealthCheckRow(
+                        label = "Blood Oxygen (SpO2)",
+                        valueText = if (day.spo2Avg > 0) String.format(Locale.US, "%.1f%%", day.spo2Avg) else "--",
+                        rangeText = "Healthy >= 95%",
+                        inRange = day.spo2Avg >= 95.0,
+                        hasData = day.spo2Avg > 0
+                    )
+                    HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline, modifier = Modifier.padding(vertical = 8.dp))
+
+                    val validTemp = day.skinTempC in 25.0..43.0
+                    HealthCheckRow(
+                        label = "Skin Temperature",
+                        valueText = if (validTemp) String.format(Locale.US, "%.1f°C", day.skinTempC) else "--",
+                        rangeText = String.format(Locale.US, "Baseline %.1f°C", snapshot.baselineTempC),
+                        inRange = abs(day.skinTempC - snapshot.baselineTempC) <= 0.8,
+                        hasData = validTemp
+                    )
+                    HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline, modifier = Modifier.padding(vertical = 8.dp))
+
+                    HealthCheckRow(
+                        label = "Blood Pressure (Trend)",
+                        valueText = if (day.bpHighAvg > 0) "${day.bpHighAvg}/${day.bpLowAvg} mmHg" else "--",
+                        rangeText = "Optimal < 130/85 mmHg",
+                        inRange = day.bpHighAvg in 85..135,
+                        hasData = day.bpHighAvg > 0
+                    )
+                }
+            }
+
+            // 2. Healthspan & Pace of Aging
             item {
                 val hs = snapshot.healthspan
                 val isYounger = hs.biologicalAge <= hs.chronologicalAge
-                WhoopSectionCard(title = "HEALTHSPAN & PACE OF AGING") {
+                WhoopSectionCard(
+                    title = "HEALTHSPAN & PACE OF AGING",
+                    trailing = {
+                        Text(
+                            text = if (hs.paceOfAging <= 1.0) "SLOWER AGING" else "ELEVATED PACE",
+                            color = if (hs.paceOfAging <= 1.0) RecoveryGreen else RecoveryYellow,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        )
+                    }
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column {
-                            Text("BIOMETRIC AGE", color = WhoopTextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("WHOOP AGE", color = WhoopTextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Text(
-                                text = "${hs.biologicalAge} yrs",
-                                color = if (isYounger) WhoopGreen else WhoopYellow,
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Black
+                                text = String.format(Locale.US, "%.1f yrs", hs.biologicalAge),
+                                color = if (isYounger) RecoveryGreen else RecoveryYellow,
+                                fontSize = 26.sp,
+                                fontWeight = FontWeight.Black,
+                                style = WhoopNumStyle
                             )
-                            Text("Actual: ${hs.chronologicalAge} yrs", color = WhoopTextMuted, fontSize = 11.sp)
+                            Text(
+                                text = "Chronological: ${hs.chronologicalAge} yrs",
+                                color = WhoopTextSecondary,
+                                fontSize = 11.sp,
+                                style = WhoopNumStyle
+                            )
                         }
                         Column(horizontalAlignment = Alignment.End) {
-                            Text("PACE OF AGING", color = WhoopTextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("PACE OF AGING", color = WhoopTextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                             Text(
-                                text = "${hs.paceOfAging}x",
-                                color = if (hs.paceOfAging <= 1.0) WhoopGreen else WhoopYellow,
+                                text = String.format(Locale.US, "%.2fx", hs.paceOfAging),
+                                color = if (hs.paceOfAging <= 1.0) RecoveryGreen else RecoveryYellow,
                                 fontSize = 24.sp,
-                                fontWeight = FontWeight.Black
+                                fontWeight = FontWeight.Black,
+                                style = WhoopNumStyle
                             )
-                            Text(if (hs.paceOfAging <= 1.0) "Slower aging" else "Elevated strain", color = WhoopTextMuted, fontSize = 11.sp)
+                            Text("Target <= 1.0x", color = WhoopTextSecondary, fontSize = 11.sp)
                         }
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(hs.summaryNote, color = Color(0xFFD5DCE8), fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    PaceOfAgingScale(paceOfAging = hs.paceOfAging)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(hs.summaryNote, color = WhoopTextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
                 }
             }
 
-            // Health Monitor
+            // 3. Stress Monitor + Breathwork
             item {
-                WhoopSectionCard(title = "HEALTH MONITOR • ${day.date} VS BASELINE") {
-                    HealthMonitorRow(
-                        label = "Resting Heart Rate",
-                        todayValue = if (day.rhrBpm > 0) "${day.rhrBpm} bpm" else "--",
-                        baselineValue = "Base ${snapshot.baselineRhr.toInt()} bpm",
-                        inRange = day.rhrBpm == 0 || abs(day.rhrBpm - snapshot.baselineRhr) <= 6.0
-                    )
-                    HealthMonitorRow(
-                        label = "Heart Rate Variability",
-                        todayValue = if (day.hrvMs > 0) "${day.hrvMs} ms" else "--",
-                        baselineValue = "Base ${snapshot.baselineHrv.toInt()} ms",
-                        inRange = day.hrvMs == 0 || day.hrvMs >= snapshot.baselineHrv * 0.82
-                    )
-                    HealthMonitorRow(
-                        label = "Blood Oxygen (SpO2)",
-                        todayValue = if (day.spo2Avg > 0) "${day.spo2Avg}%" else "--",
-                        baselineValue = "Normal ≥ 95%",
-                        inRange = day.spo2Avg == 0.0 || day.spo2Avg >= 95.0
-                    )
-                    HealthMonitorRow(
-                        label = "Respiratory Rate",
-                        todayValue = if (day.respRate > 0) "${day.respRate} rpm" else "--",
-                        baselineValue = "Normal 12–20 rpm",
-                        inRange = day.respRate == 0.0 || day.respRate in 10.0..22.0
-                    )
-                    HealthMonitorRow(
-                        label = "Skin Temperature",
-                        todayValue = if (day.skinTempC > 0) "${day.skinTempC}°C" else "--",
-                        baselineValue = "Base ${String.format("%.1f", snapshot.baselineTempC)}°C",
-                        inRange = day.skinTempC == 0.0 || abs(day.skinTempC - snapshot.baselineTempC) <= 0.8
-                    )
-                    HealthMonitorRow(
-                        label = "Blood Pressure (Trend)",
-                        todayValue = if (day.bpHighAvg > 0) "${day.bpHighAvg}/${day.bpLowAvg} mmHg" else "--",
-                        baselineValue = "Optical PPG estimate",
-                        inRange = day.bpHighAvg == 0 || day.bpHighAvg in 90..135
-                    )
+                WhoopSectionCard(title = "DAILY STRESS MONITOR") {
+                    StressMonitorGauge(stressScore = day.stressScore, stressLabel = day.stressLabel)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    StressTimelineChart(hourlyStress = day.hourlyStressTimeline)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onOpenBreathwork,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.SelfImprovement, contentDescription = null, tint = RecoveryGreen, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Lower Stress with 2-Min Breathwork", color = RecoveryGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 
-            // Journal Habit Impact Correlations (Reddit Wishlist!)
+            // 4. Multi-Window Trend Graphs (7D / 14D / 30D)
             item {
-                WhoopSectionCard(title = "JOURNAL IMPACT CORRELATIONS") {
-                    if (snapshot.habitImpacts.isEmpty()) {
-                        Text(
-                            text = "Log journal tags over 2+ days to calculate exact Recovery % and HRV impacts per habit.",
-                            color = WhoopTextMuted,
-                            fontSize = 12.sp
-                        )
-                    } else {
-                        snapshot.habitImpacts.take(8).forEach { imp ->
-                            val sign = if (imp.recoveryDeltaPct >= 0) "+" else ""
-                            val color = if (imp.recoveryDeltaPct >= 0) WhoopGreen else WhoopRed
-                            Row(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "BIOMETRIC TRENDS",
+                        color = WhoopTextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.6.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(WhoopSurface)
+                            .border(0.75.dp, WhoopHairline, RoundedCornerShape(10.dp))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(7, 14, 30).forEach { w ->
+                            val selected = windowDays == w
+                            Text(
+                                text = "${w}D",
+                                color = if (selected) Color.Black else WhoopTextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = WhoopNumStyle,
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("${imp.tag} (${imp.sampleCount}d)", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    text = "$sign${imp.recoveryDeltaPct}% Rec • ${if (imp.hrvDeltaMs >= 0) "+" else ""}${imp.hrvDeltaMs}ms HRV",
-                                    color = color,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Strength PRs & Overload Suggestions (Reddit Wishlist!)
-            if (snapshot.strengthPrs.isNotEmpty()) {
-                item {
-                    WhoopSectionCard(title = "STRENGTH PRs & OVERLOAD COACH") {
-                        snapshot.strengthPrs.take(6).forEach { pr ->
-                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(pr.exerciseName, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                    Text("${pr.bestWeightKg} kg × ${pr.bestReps}", color = WhoopCyan, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
-                                }
-                                Text(pr.suggestion, color = WhoopGreen, fontSize = 11.sp)
-                            }
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (selected) RecoveryGreen else Color.Transparent)
+                                    .clickable { windowDays = w }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
                         }
                     }
                 }
             }
 
             item {
-                WhoopSectionCard(title = "RECOVERY TREND (7 DAYS)") {
+                WhoopSectionCard(title = "RECOVERY TREND (%) • ${windowDays}D") {
                     MiniBarTrendChart(
-                        items = recent.map { it.date to it.recoveryPct.toFloat() },
+                        items = slice.map { it.date to it.recoveryPct.toFloat() },
                         maxValue = 100f,
                         barColor = { v ->
                             when {
-                                v >= 67f -> WhoopGreen
-                                v >= 34f -> WhoopYellow
-                                else -> WhoopRed
+                                v >= 67f -> RecoveryGreen
+                                v >= 34f -> RecoveryYellow
+                                else -> RecoveryRed
                             }
                         },
                         valueFormatter = { "${it.toInt()}%" }
@@ -191,84 +307,127 @@ fun TrendsTab(
             }
 
             item {
-                WhoopSectionCard(title = "DAY STRAIN TREND (0–21)") {
+                WhoopSectionCard(title = "STRAIN TREND (0–21) • ${windowDays}D") {
                     MiniBarTrendChart(
-                        items = recent.map { it.date to it.strainScore.toFloat() },
+                        items = slice.map { it.date to it.strainScore.toFloat() },
                         maxValue = 21f,
-                        barColor = { WhoopCyan },
-                        valueFormatter = { String.format("%.1f", it) }
+                        barColor = { StrainBlue },
+                        valueFormatter = { String.format(Locale.US, "%.1f", it) }
                     )
                 }
             }
 
             item {
-                WhoopSectionCard(title = "SLEEP DURATION TREND (HOURS)") {
+                WhoopSectionCard(title = "SLEEP HOURS • ${windowDays}D") {
                     MiniBarTrendChart(
-                        items = recent.map { it.date to (it.sleepTotalMin / 60f) },
+                        items = slice.map { it.date to (it.sleepTotalMin / 60f) },
                         maxValue = 10f,
-                        barColor = { WhoopSleepBlue },
-                        valueFormatter = { String.format("%.1fh", it) }
+                        barColor = { SleepPeriwinkle },
+                        valueFormatter = { String.format(Locale.US, "%.1fh", it) }
                     )
                 }
             }
 
             item {
-                WhoopSectionCard(title = "RESTING HEART RATE TREND (BPM)") {
-                    val maxRhr = (recent.maxOfOrNull { it.rhrBpm } ?: 80).coerceAtLeast(75).toFloat()
+                WhoopSectionCard(title = "HRV TREND (MS) • ${windowDays}D") {
+                    val maxHrv = (slice.maxOfOrNull { it.hrvMs } ?: 80).coerceAtLeast(60).toFloat()
                     MiniBarTrendChart(
-                        items = recent.map { it.date to it.rhrBpm.toFloat() },
-                        maxValue = maxRhr,
-                        barColor = { WhoopGreen },
+                        items = slice.map { it.date to it.hrvMs.toFloat() },
+                        maxValue = maxHrv,
+                        barColor = { RecoveryGreen },
                         valueFormatter = { "${it.toInt()}" }
                     )
                 }
             }
 
             item {
-                WhoopSectionCard(title = "DAILY STEPS TREND") {
-                    val maxSteps = (recent.maxOfOrNull { it.stepsTotal } ?: 8000).coerceAtLeast(4000).toFloat()
+                WhoopSectionCard(title = "RESTING HEART RATE (BPM) • ${windowDays}D") {
+                    val maxRhr = (slice.maxOfOrNull { it.rhrBpm } ?: 80).coerceAtLeast(70).toFloat()
                     MiniBarTrendChart(
-                        items = recent.map { it.date to it.stepsTotal.toFloat() },
-                        maxValue = maxSteps,
-                        barColor = { WhoopYellow },
-                        valueFormatter = { if (it >= 1000f) String.format("%.1fk", it / 1000f) else "${it.toInt()}" }
+                        items = slice.map { it.date to it.rhrBpm.toFloat() },
+                        maxValue = maxRhr,
+                        barColor = { RecoveryYellow },
+                        valueFormatter = { "${it.toInt()}" }
                     )
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(22.dp)) }
+            // 5. Free Cloud Report Export
+            item {
+                Button(
+                    onClick = {
+                        val json = onBuildExportJson()
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "Fit Tracker by Zawad Health Report")
+                            putExtra(Intent.EXTRA_TEXT, json)
+                        }
+                        context.startActivity(Intent.createChooser(sendIntent, "Export Health Report (JSON)"))
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = WhoopSurfaceElevated,
+                        contentColor = WhoopTextPrimary
+                    ),
+                    border = androidx.compose.foundation.BorderStroke(0.75.dp, WhoopHairline)
+                ) {
+                    Icon(Icons.Default.IosShare, contentDescription = null, tint = StrainBlue, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Export Health Report (JSON)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            item { Spacer(modifier = Modifier.height(18.dp)) }
         }
     }
 }
 
 @Composable
-private fun HealthMonitorRow(
+private fun HealthCheckRow(
     label: String,
-    todayValue: String,
-    baselineValue: String,
-    inRange: Boolean
+    valueText: String,
+    rangeText: String,
+    inRange: Boolean,
+    hasData: Boolean
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(text = label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Text(text = baselineValue, color = WhoopTextMuted, fontSize = 11.sp)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, color = WhoopTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(rangeText, color = WhoopTextSecondary, fontSize = 11.sp, style = WhoopNumStyle)
         }
-        Column(horizontalAlignment = Alignment.End) {
-            Text(
-                text = todayValue,
-                color = if (todayValue == "--") WhoopTextMuted else if (inRange) WhoopGreen else WhoopYellow,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = if (todayValue == "--") "Waiting" else if (inRange) "In Range" else "Out of Range",
-                color = WhoopTextMuted,
-                fontSize = 10.sp
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(horizontalAlignment = Alignment.End) {
+                Text(valueText, color = WhoopTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold, style = WhoopNumStyle)
+                Text(
+                    text = when {
+                        !hasData -> "Waiting sync"
+                        inRange -> "Within range"
+                        else -> "Out of range"
+                    },
+                    color = when {
+                        !hasData -> WhoopTextSecondary
+                        inRange -> RecoveryGreen
+                        else -> RecoveryYellow
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                imageVector = if (!hasData || inRange) Icons.Default.CheckCircle else Icons.Default.Warning,
+                contentDescription = null,
+                tint = when {
+                    !hasData -> WhoopTextSecondary
+                    inRange -> RecoveryGreen
+                    else -> RecoveryYellow
+                },
+                modifier = Modifier.size(18.dp)
             )
         }
     }

@@ -53,6 +53,15 @@ data class SleepPlannerRecommendation(
     val coachNote: String
 )
 
+data class WeeklyPlanProgress(
+    val greenRecoveryDays: Int,
+    val greenGoal: Int,
+    val strainTargetDays: Int,
+    val strainGoal: Int,
+    val sleepGoalDays: Int,
+    val sleepGoal: Int
+)
+
 data class DailyAnalytics(
     val date: String,
     val recoveryPct: Int,
@@ -60,9 +69,13 @@ data class DailyAnalytics(
     val recoverySignalsNote: String,
     val strainScore: Double,
     val strainZoneMinutes: List<Int>,
-    val stressScore: Double, // 0.0 - 3.0 Whoop Stress Monitor
+    val stressScore: Double,
     val stressLabel: String,
+    val hourlyStressTimeline: List<Pair<String, Double>>,
+    val hourlyHrTimeline: List<Pair<String, Int>>,
     val sleepPerfPct: Int,
+    val sleepEfficiencyPct: Int,
+    val sleepConsistencyPct: Int,
     val sleepTotalMin: Int,
     val sleepNeedMin: Int,
     val deepMin: Int,
@@ -94,12 +107,15 @@ data class DailyAnalytics(
 
 data class AnalyticsSnapshot(
     val activeMac: String,
+    val streakDays: Int,
     val today: DailyAnalytics,
     val history: List<DailyAnalytics>,
     val baselineRhr: Double,
     val baselineHrv: Double,
     val baselineSleepMin: Double,
     val baselineTempC: Double,
+    val baselineRespRate: Double,
+    val weeklyPlan: WeeklyPlanProgress,
     val healthspan: HealthspanSummary,
     val sleepPlanner: SleepPlannerRecommendation,
     val habitImpacts: List<HabitImpact>,
@@ -149,12 +165,18 @@ object WhoopAnalyticsEngine {
         val validRhrs = rawDays.map { it.rhrBpm }.filter { it in 35..110 }
         val validHrvs = rawDays.map { it.hrvMs }.filter { it > 0 }
         val validSleeps = rawDays.map { it.sleepTotalMin }.filter { it > 60 }
-        val validTemps = rawDays.map { it.skinTempC }.filter { it in 30.0..42.0 }
+        val validTemps = rawDays.map { it.skinTempC }.filter { it in 25.0..43.0 }
+        val validResps = rawDays.map { it.respRate }.filter { it in 6.0..40.0 }
 
         val baseRhr = if (validRhrs.isNotEmpty()) validRhrs.average() else 62.0
         val baseHrv = if (validHrvs.isNotEmpty()) validHrvs.average() else 50.0
         val baseSleepMin = if (validSleeps.isNotEmpty()) validSleeps.average() else profile.sleepGoalMinutes.toDouble()
         val baseTempC = if (validTemps.isNotEmpty()) validTemps.average() else 36.4
+        val baseResp = if (validResps.isNotEmpty()) validResps.average() else 15.0
+
+        // Typical bedtime for sleep consistency calculation
+        val bedMinutesList = rawDays.mapNotNull { parseClockMinutes(it.sleepDownTime) }
+        val avgBedMin = if (bedMinutesList.isNotEmpty()) bedMinutesList.average() else null
 
         val history = rawDays.mapIndexed { idx, raw ->
             val prevDayStrain = rawDays.getOrNull(idx + 1)?.strainScore ?: 10.0
@@ -171,6 +193,16 @@ object WhoopAnalyticsEngine {
                 0
             }
 
+            val sleepEfficiency = if (raw.sleepTotalMin > 0) {
+                (100 - raw.wakeCount * 3).coerceIn(65, 99)
+            } else 0
+
+            val bedMin = parseClockMinutes(raw.sleepDownTime)
+            val sleepConsistency = if (raw.sleepTotalMin > 0 && bedMin != null && avgBedMin != null) {
+                val diff = abs(bedMin - avgBedMin).coerceAtMost(180.0)
+                (100 - (diff / 180.0 * 45.0)).roundToInt().coerceIn(50, 99)
+            } else if (raw.sleepTotalMin > 0) 85 else 0
+
             val (recoveryPct, signalsNote) = computeRecovery(
                 raw = raw,
                 sleepPerfPct = sleepPerf,
@@ -185,7 +217,7 @@ object WhoopAnalyticsEngine {
                 else -> RecoveryZone.RED
             }
 
-            val (stressScore, stressLabel) = computeStress(raw, baseRhr, baseHrv)
+            val (stressScore, stressLabel, stressTimeline) = computeStress(raw, baseRhr, baseHrv)
             val (headline, advice, targetRange) = coachCopy(
                 zone = zone,
                 recoveryPct = recoveryPct,
@@ -203,7 +235,11 @@ object WhoopAnalyticsEngine {
                 strainZoneMinutes = raw.zoneMinutes,
                 stressScore = stressScore,
                 stressLabel = stressLabel,
+                hourlyStressTimeline = stressTimeline,
+                hourlyHrTimeline = raw.hourlyHrTimeline,
                 sleepPerfPct = sleepPerf,
+                sleepEfficiencyPct = sleepEfficiency,
+                sleepConsistencyPct = sleepConsistency,
                 sleepTotalMin = raw.sleepTotalMin,
                 sleepNeedMin = sleepNeed,
                 deepMin = raw.deepMin,
@@ -235,6 +271,16 @@ object WhoopAnalyticsEngine {
         }
 
         val today = history.firstOrNull { it.date == todayStr } ?: history.first()
+        val streak = rawDays.takeWhile { it.hasAnyData }.size
+        val last7 = history.take(7)
+        val weeklyPlan = WeeklyPlanProgress(
+            greenRecoveryDays = last7.count { it.recoveryZone == RecoveryZone.GREEN && it.recoveryPct > 0 },
+            greenGoal = 5,
+            strainTargetDays = last7.count { it.strainScore >= 8.0 },
+            strainGoal = 5,
+            sleepGoalDays = last7.count { it.sleepPerfPct >= 80 },
+            sleepGoal = 5
+        )
         val healthspan = computeHealthspan(profile, history, baseRhr, baseHrv, baseSleepMin)
         val sleepPlanner = computeSleepPlanner(today, history, profile)
         val habitImpacts = computeHabitImpacts(history, journalByDate)
@@ -242,12 +288,15 @@ object WhoopAnalyticsEngine {
 
         return AnalyticsSnapshot(
             activeMac = dataset.activeMac,
+            streakDays = streak,
             today = today,
             history = history,
             baselineRhr = baseRhr,
             baselineHrv = baseHrv,
             baselineSleepMin = baseSleepMin,
             baselineTempC = baseTempC,
+            baselineRespRate = baseResp,
+            weeklyPlan = weeklyPlan,
             healthspan = healthspan,
             sleepPlanner = sleepPlanner,
             habitImpacts = habitImpacts,
@@ -255,6 +304,39 @@ object WhoopAnalyticsEngine {
             journalByDate = journalByDate,
             missingNewTables = dataset.missingNewTables
         )
+    }
+
+    fun answerCoachQuestion(question: String, snapshot: AnalyticsSnapshot): String {
+        val q = question.lowercase(Locale.US)
+        val today = snapshot.today
+        return when {
+            q.contains("recovery") || q.contains("ready") || q.contains("low") || q.contains("high") -> {
+                val rhrDiff = if (today.rhrBpm > 0) today.rhrBpm - snapshot.baselineRhr.roundToInt() else 0
+                "Your Recovery is ${today.recoveryPct}% (${today.recoveryZone.name}). " +
+                    "RHR is ${if (today.rhrBpm > 0) "${today.rhrBpm} bpm (${if (rhrDiff <= 0) "$rhrDiff" else "+$rhrDiff"} vs baseline)" else "unavailable"}, " +
+                    "HRV is ${if (today.hrvMs > 0) "${today.hrvMs} ms (base ${snapshot.baselineHrv.roundToInt()} ms)" else "awaiting overnight HRV"}, " +
+                    "and Sleep Performance is ${today.sleepPerfPct}%. ${today.targetStrainRange}."
+            }
+            q.contains("hrv") || q.contains("habit") || q.contains("journal") -> {
+                val best = snapshot.habitImpacts.maxByOrNull { it.recoveryDeltaPct }
+                if (best != null) {
+                    "Your strongest positive habit so far is ${best.tag} (${best.recoveryDeltaPct}% Recovery delta, ${best.hrvDeltaMs}ms HRV across ${best.sampleCount} days). Keep logging daily habits to sharpen this."
+                } else {
+                    "Your 30-day baseline HRV is ${snapshot.baselineHrv.roundToInt()} ms. Log journal tags over 2+ days to reveal exact habit-to-HRV impacts."
+                }
+            }
+            q.contains("sleep") || q.contains("bed") || q.contains("shift") -> {
+                val p = snapshot.sleepPlanner
+                "Sleep Debt is ${p.sleepDebtMin}m. Tonight's Sleep Need is ${p.sleepNeedMin / 60}h ${p.sleepNeedMin % 60}m — aim for bed by ${p.targetBedtime} to wake at ${p.targetWakeTime}."
+            }
+            q.contains("strain") || q.contains("workout") || q.contains("train") -> {
+                val prNote = snapshot.strengthPrs.firstOrNull()?.let { " Top Strength suggestion: ${it.exerciseName} → ${it.suggestion}." } ?: ""
+                "Today's Strain is ${today.strainScore} / 21.0 (${today.targetStrainRange}).$prNote"
+            }
+            else -> {
+                "Today: Recovery ${today.recoveryPct}%, Strain ${today.strainScore}, Sleep ${today.sleepPerfPct}% (${today.sleepTotalMin / 60}h ${today.sleepTotalMin % 60}m), Stress ${today.stressScore}/3.0. Pace of Aging: ${snapshot.healthspan.paceOfAging}x."
+            }
+        }
     }
 
     fun computeWorkoutStrain(avgHr: Int, durationMin: Int, profile: UserProfileSettings): Double {
@@ -293,11 +375,21 @@ object WhoopAnalyticsEngine {
         }
     }
 
+    private fun parseClockMinutes(hhmm: String): Double? {
+        if (!hhmm.contains(":")) return null
+        val p = hhmm.split(":")
+        val h = p.getOrNull(0)?.toIntOrNull() ?: return null
+        val m = p.getOrNull(1)?.toIntOrNull() ?: return null
+        return (h * 60 + m).toDouble()
+    }
+
     private data class RawDay(
         val date: String,
         val hasAnyData: Boolean,
         val strainScore: Double,
         val zoneMinutes: List<Int>,
+        val hourlyHrTimeline: List<Pair<String, Int>>,
+        val healthOrdered: List<HealthSampleDto>,
         val sleepTotalMin: Int,
         val deepMin: Int,
         val lightMin: Int,
@@ -334,7 +426,8 @@ object WhoopAnalyticsEngine {
         nutrition: NutritionLogDto,
         profile: UserProfileSettings
     ): RawDay {
-        val validHrs = health.map { it.heartRate }.filter { it in 35..220 }
+        val orderedHealth = health.sortedBy { it.recordedAt }
+        val validHrs = orderedHealth.map { it.heartRate }.filter { it in 35..220 }
         val sortedHrs = validHrs.sorted()
         val rhr = if (sortedHrs.isNotEmpty()) {
             val lowSliceCount = (sortedHrs.size * 0.12).roundToInt().coerceAtLeast(1)
@@ -344,6 +437,15 @@ object WhoopAnalyticsEngine {
         }
         val avgHr = if (validHrs.isNotEmpty()) validHrs.average().roundToInt() else 0
         val maxHrObserved = maxOf(validHrs.maxOrNull() ?: 0, workouts.maxOfOrNull { it.maxHr } ?: 0)
+
+        // Bucket HR by hour ("00".."23") for crisp 24h chart
+        val hrTimeline = orderedHealth
+            .filter { it.heartRate in 35..220 }
+            .groupBy { it.recordedAt.takeLast(8).take(2) }
+            .mapNotNull { (hour, list) ->
+                if (hour.isBlank()) null else "$hour:00" to list.map { it.heartRate }.average().roundToInt()
+            }
+            .sortedBy { it.first }
 
         val userMaxHr = profile.maxHr.toDouble()
         val zones = IntArray(5)
@@ -398,13 +500,21 @@ object WhoopAnalyticsEngine {
         val respVals = spo2s.map { it.respirationRate }.filter { it in 6..40 }
         val respRate = if (respVals.isNotEmpty()) ((respVals.average() * 10.0).roundToInt() / 10.0) else 0.0
 
-        val dedicatedTemps = temps.map { it.temperatureC }.filter { it in 30.0..42.0 }
-        val originTemps = health.mapNotNull { h ->
-            if (h.tempOne in 300..420) h.tempOne / 10.0 else if (h.tempOne in 30..42) h.tempOne.toDouble() else null
+        // Skin Temperature: prefer dedicated temperatureSamples (populated from OriginData.baseTemperature/temperature + TemptureData + Spot Check)
+        val dedicatedTemps = temps.map { it.temperatureC }.filter { it in 25.0..43.0 }
+        val dedicatedBaseTemps = temps.map { it.baseTemperatureC }.filter { it in 25.0..43.0 }
+        val originTempOnes = health.mapNotNull { h ->
+            when {
+                h.tempOne in 250..430 -> h.tempOne / 10.0
+                h.tempOne in 2500..4300 -> h.tempOne / 100.0
+                h.tempOne in 25..43 -> h.tempOne.toDouble()
+                else -> null
+            }
         }
         val skinTempC = when {
             dedicatedTemps.isNotEmpty() -> (dedicatedTemps.average() * 10.0).roundToInt() / 10.0
-            originTemps.isNotEmpty() -> (originTemps.average() * 10.0).roundToInt() / 10.0
+            dedicatedBaseTemps.isNotEmpty() -> (dedicatedBaseTemps.average() * 10.0).roundToInt() / 10.0
+            originTempOnes.isNotEmpty() -> (originTempOnes.average() * 10.0).roundToInt() / 10.0
             else -> 0.0
         }
 
@@ -417,6 +527,8 @@ object WhoopAnalyticsEngine {
                 spo2s.isNotEmpty() || temps.isNotEmpty() || workouts.isNotEmpty(),
             strainScore = strain,
             zoneMinutes = zones.toList(),
+            hourlyHrTimeline = hrTimeline,
+            healthOrdered = orderedHealth,
             sleepTotalMin = sleepTotalMin,
             deepMin = deepMin,
             lightMin = lightMin,
@@ -485,7 +597,7 @@ object WhoopAnalyticsEngine {
             usedSignals += "SpO2"
         }
 
-        if (raw.skinTempC in 30.0..42.0) {
+        if (raw.skinTempC in 25.0..43.0) {
             val tempDeviation = abs(raw.skinTempC - baseTempC)
             val tempScore = (100.0 - tempDeviation * 35.0).coerceIn(20.0, 100.0)
             weightedScore += tempScore * 0.05
@@ -503,8 +615,29 @@ object WhoopAnalyticsEngine {
         return finalPct to note
     }
 
-    private fun computeStress(raw: RawDay, baseRhr: Double, baseHrv: Double): Pair<Double, String> {
-        if (raw.avgHrBpm <= 0) return 0.0 to "No data"
+    private fun computeStress(
+        raw: RawDay,
+        baseRhr: Double,
+        baseHrv: Double
+    ): Triple<Double, String, List<Pair<String, Double>>> {
+        if (raw.avgHrBpm <= 0) return Triple(0.0, "No data", emptyList())
+
+        // Motion-filtered stress timeline (buckets with low step movement but elevated HR -> higher non-exercise stress)
+        val timeline = raw.healthOrdered
+            .filter { it.heartRate in 35..220 }
+            .groupBy { it.recordedAt.takeLast(8).take(2) }
+            .mapNotNull { (hour, samples) ->
+                if (hour.isBlank()) null else {
+                    val avgH = samples.map { it.heartRate }.average()
+                    val avgSteps = samples.map { it.steps }.average()
+                    // Filter out high-motion exertion from pure physiological stress
+                    val motionDiscount = if (avgSteps > 180) 0.55 else 1.0
+                    val s = (((avgH - baseRhr) / 26.0) * motionDiscount + 0.35).coerceIn(0.1, 3.0)
+                    "$hour:00" to ((s * 10.0).roundToInt() / 10.0)
+                }
+            }
+            .sortedBy { it.first }
+
         val hrElevation = ((raw.avgHrBpm - baseRhr) / 30.0).coerceIn(0.0, 2.2)
         val hrvFactor = if (raw.hrvMs > 0) ((baseHrv - raw.hrvMs) / baseHrv.coerceAtLeast(20.0)).coerceIn(-0.4, 0.8) else 0.2
         val rawStress = (hrElevation + hrvFactor + 0.35).coerceIn(0.1, 3.0)
@@ -514,7 +647,7 @@ object WhoopAnalyticsEngine {
             rounded < 2.0 -> "Medium"
             else -> "High"
         }
-        return rounded to label
+        return Triple(rounded, label, timeline)
     }
 
     private fun computeHealthspan(
@@ -541,7 +674,7 @@ object WhoopAnalyticsEngine {
 
         val ageDelta = (rhrShift + hrvShift + sleepShift + fitnessShift).coerceIn(-7.0, 7.0)
         val bioAge = ((profile.age + ageDelta) * 10.0).roundToInt() / 10.0
-        val pace = (1.0 + ageDelta / 15.0).coerceIn(0.65, 1.35)
+        val pace = (1.0 + ageDelta / 15.0).coerceIn(0.6, 1.4)
         val paceRounded = (pace * 10.0).roundToInt() / 10.0
         val note = if (ageDelta <= -0.5) {
             "Your cardiovascular fitness & recovery trend younger than your chronological age."
@@ -568,7 +701,6 @@ object WhoopAnalyticsEngine {
         val debt = (profile.sleepGoalMinutes - avgActual).coerceIn(0, 120)
         val totalNeed = (profile.sleepGoalMinutes + (today.strainScore * 3.5).roundToInt() + (debt / 2)).coerceIn(390, 600)
 
-        // Infer user's natural wake time from most recent primary sleep session (supports night-shift!)
         val wakeStr = history.firstOrNull { it.sleepUpTime != "--:--" }?.sleepUpTime ?: "11:00"
         val wakeParts = wakeStr.split(":")
         val wakeH = wakeParts.getOrNull(0)?.toIntOrNull() ?: 11
@@ -595,7 +727,6 @@ object WhoopAnalyticsEngine {
         journals: Map<String, DailyJournalDto>
     ): List<HabitImpact> {
         if (history.size < 2) return emptyList()
-        val dayByDate = history.associateBy { it.date }
         val builtInExtractors: Map<String, (DailyJournalDto) -> Boolean> = linkedMapOf(
             "Caffeine" to { it.caffeine },
             "Alcohol" to { it.alcohol },
@@ -605,7 +736,6 @@ object WhoopAnalyticsEngine {
             "High Stress" to { it.highStress }
         )
         val customTags = journals.values.flatMap { it.customTags }.distinct()
-
         val allTagNames = builtInExtractors.keys + customTags
         val impacts = mutableListOf<HabitImpact>()
 
@@ -669,19 +799,19 @@ object WhoopAnalyticsEngine {
             RecoveryZone.GREEN -> Triple(
                 "Primed to Perform ($recoveryPct%)",
                 "Physiology is recovered. Ideal day to push cardiovascular strain or aim for progressive overload.",
-                "Target Strain: 14.0 – 18.0"
+                "Target 14.0 – 18.0"
             )
             RecoveryZone.YELLOW -> Triple(
                 "Moderate Readiness ($recoveryPct%)",
                 if (sleepPerf < 75) "Maintain steady aerobic work today and prioritize extra sleep tonight."
                 else "Balanced baseline. Train at moderate intensity without overreaching.",
-                "Target Strain: 9.0 – 13.5"
+                "Target 9.0 – 13.5"
             )
             RecoveryZone.RED -> Triple(
                 "Focus on Recovery ($recoveryPct%)",
                 if (strain > 10.0) "Strain is elevated on low recovery. Shift to mobility, hydration, and earlier rest."
                 else "Keep strain light today — focus on hydration, nutrition, and sleep.",
-                "Target Strain: 0.0 – 8.0"
+                "Target 0.0 – 8.0"
             )
         }
     }

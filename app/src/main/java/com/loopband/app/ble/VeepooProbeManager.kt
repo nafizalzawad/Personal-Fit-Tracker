@@ -198,6 +198,8 @@ data class ProbeUiState(
     val deviceNumber: String = "-",
     val firmwareVersion: String = "-",
     val batteryPercent: Int? = null,
+    val isCharging: Boolean = false,
+    val batteryPowerModel: Int = 0,
     val watchDataDay: Int = 3,
     val capabilitiesSummary: List<Pair<String, String>> = emptyList(),
     val sensorSwitches: List<SensorSwitchUi> = emptyList(),
@@ -236,6 +238,8 @@ class VeepooProbeManager(
     private var latestSpo2AutoOpen: Boolean? = null
     private var lastDataset: CloudDataset = CloudDataset()
     private var workoutTickerJob: Job? = null
+    private var batteryPollJob: Job? = null
+    private var lastTempSpotSaveMs: Long = 0L
 
     private val _state = MutableStateFlow(
         ProbeUiState(
@@ -563,6 +567,50 @@ class VeepooProbeManager(
         _state.update { it.copy(activeWorkout = ActiveWorkoutState()) }
     }
 
+    fun logPastActivity(
+        activityType: String,
+        durationMin: Int,
+        avgHr: Int,
+        notes: String = ""
+    ) {
+        scope.launch {
+            val mac = resolveActiveMac()
+            if (mac.isBlank()) {
+                log("Connect E500 at least once before logging activities.")
+                return@launch
+            }
+            val nowMillis = System.currentTimeMillis()
+            val startedMillis = nowMillis - (durationMin.coerceAtLeast(1) * 60_000L)
+            val startedIso = isoFmt.format(Date(startedMillis))
+            val endedIso = isoFmt.format(Date(nowMillis))
+            val dateStr = _state.value.selectedDate.ifBlank { dateFmt.format(Date(nowMillis)) }
+            val safeAvgHr = avgHr.coerceIn(50, 210)
+            val strain = WhoopAnalyticsEngine.computeWorkoutStrain(safeAvgHr, durationMin.coerceAtLeast(1), _state.value.profile)
+            val kcal = (durationMin.coerceAtLeast(1) * (safeAvgHr * 0.085)).roundToInt().toDouble()
+            val dto = WorkoutDto(
+                deviceMac = mac,
+                date = dateStr,
+                startedAt = startedIso,
+                endedAt = endedIso,
+                activityType = activityType,
+                durationMin = durationMin.coerceAtLeast(1),
+                avgHr = safeAvgHr,
+                maxHr = (safeAvgHr + 18).coerceAtMost(215),
+                strainAdded = strain,
+                calories = kcal,
+                notes = notes
+            )
+            lastDataset = lastDataset.copy(workouts = listOf(dto) + lastDataset.workouts)
+            val snap = WhoopAnalyticsEngine.compute(lastDataset, _state.value.profile)
+            _state.update { it.copy(analytics = snap) }
+            supabase.upsertWorkout(dto).onSuccess {
+                log("Auto-saved past activity: ${dto.activityType} (+${dto.strainAdded} Strain)")
+            }.onFailure { err ->
+                log("Past activity save err: ${err.message}")
+            }
+        }
+    }
+
     fun finishAndAutoSaveWorkout(notes: String = "") {
         val w = _state.value.activeWorkout
         if (!w.isActive) return
@@ -686,9 +734,11 @@ class VeepooProbeManager(
                     Constants.STATUS_CONNECTED -> log("GATT status: CONNECTED")
                     Constants.STATUS_DISCONNECTED -> {
                         log("GATT status: DISCONNECTED")
+                        batteryPollJob?.cancel()
                         _state.update {
                             it.copy(
                                 connectionState = ConnectionState.DISCONNECTED,
+                                isCharging = false,
                                 isLiveHrActive = false,
                                 isSyncing = false,
                                 spotCheck = SpotCheckState()
@@ -734,6 +784,7 @@ class VeepooProbeManager(
                     }
                     syncDefaultPersonInfo()
                     readBattery()
+                    startForegroundBatteryPoll()
                     readClassicSensorSettings()
                     readBandAlarms()
                     BandBackgroundService.startIfEnabled(appContext)
@@ -792,11 +843,13 @@ class VeepooProbeManager(
     }
 
     fun disconnect() {
+        batteryPollJob?.cancel()
         BandBackgroundService.stop(appContext)
         vp.disconnectWatch(IBleWriteResponse { })
         _state.update {
             it.copy(
                 connectionState = ConnectionState.DISCONNECTED,
+                isCharging = false,
                 isLiveHrActive = false,
                 isSyncing = false,
                 spotCheck = SpotCheckState()
@@ -804,12 +857,95 @@ class VeepooProbeManager(
         }
     }
 
-    fun readBattery() {
+    private fun startForegroundBatteryPoll() {
+        batteryPollJob?.cancel()
+        batteryPollJob = scope.launch {
+            while (isActive && _state.value.connectionState == ConnectionState.CONNECTED) {
+                delay(15_000L)
+                if (_state.value.connectionState == ConnectionState.CONNECTED &&
+                    !_state.value.isSyncing &&
+                    _state.value.spotCheck.activeType == null
+                ) {
+                    readBattery(quiet = true)
+                }
+            }
+        }
+    }
+
+    fun readBattery(quiet: Boolean = false) {
         vp.readBattery(defaultWriteResponse, object : IBatteryDataListener {
             override fun onDataChange(batteryData: BatteryData) {
-                _state.update { it.copy(batteryPercent = batteryData.batteryPercent) }
+                val pct = if (batteryData.isPercent) {
+                    batteryData.batteryPercent
+                } else {
+                    (batteryData.batteryLevel * 25).coerceIn(0, 100)
+                }
+                val pm = batteryData.powerModel
+                val charging = pm == 1 || pm == 3
+                if (!quiet || charging != _state.value.isCharging) {
+                    log("Battery: $pct% (powerModel=$pm, charging=$charging, level=${batteryData.batteryLevel})")
+                }
+                _state.update {
+                    it.copy(
+                        batteryPercent = pct,
+                        isCharging = charging,
+                        batteryPowerModel = pm
+                    )
+                }
             }
         })
+    }
+
+    private suspend fun readBatterySuspend() = withTimeoutOrNull(3_000L) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            vp.readBattery(defaultWriteResponse, object : IBatteryDataListener {
+                override fun onDataChange(batteryData: BatteryData) {
+                    val pct = if (batteryData.isPercent) {
+                        batteryData.batteryPercent
+                    } else {
+                        (batteryData.batteryLevel * 25).coerceIn(0, 100)
+                    }
+                    val pm = batteryData.powerModel
+                    val charging = pm == 1 || pm == 3
+                    if (charging != _state.value.isCharging) {
+                        log("Battery: $pct% (powerModel=$pm, charging=$charging)")
+                    }
+                    _state.update {
+                        it.copy(
+                            batteryPercent = pct,
+                            isCharging = charging,
+                            batteryPowerModel = pm
+                        )
+                    }
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            })
+        }
+    }
+
+    private fun saveLiveTemperatureToCloud(tempC: Double, baseTempC: Double) {
+        scope.launch {
+            val mac = resolveActiveMac()
+            if (mac.isBlank()) return@launch
+            val now = Date()
+            val dto = TemperatureSampleDto(
+                deviceMac = mac,
+                recordedAt = isoFmt.format(now),
+                date = dateFmt.format(now),
+                temperatureC = tempC,
+                baseTemperatureC = if (baseTempC in 25.0..43.0) baseTempC else tempC
+            )
+            lastDataset = lastDataset.copy(
+                temperatureSamples = (listOf(dto) + lastDataset.temperatureSamples).distinctBy { it.recordedAt }
+            )
+            val snap = WhoopAnalyticsEngine.compute(lastDataset, _state.value.profile)
+            _state.update { it.copy(analytics = snap) }
+            supabase.upsertTemperatureSamples(listOf(dto)).onSuccess {
+                log("Saved live skin temp ${String.format(Locale.US, "%.2f", tempC)}°C")
+            }.onFailure { err ->
+                log("Live temp save err: ${err.message}")
+            }
+        }
     }
 
     // ---- Classic 24/7 Sensors & Custom SpO2 Window ----
@@ -1051,14 +1187,20 @@ class VeepooProbeManager(
             SpotCheckType.TEMP -> {
                 vp.startDetectTempture(defaultWriteResponse, object : ITemptureDetectDataListener {
                     override fun onDataChange(t: TemptureDetectData) {
+                        val validTemp = t.tempture in 25f..43f
                         _state.update { st ->
                             st.copy(
                                 spotCheck = st.spotCheck.copy(
-                                    tempC = if (t.tempture > 20f) t.tempture else st.spotCheck.tempC,
+                                    tempC = if (validTemp) t.tempture else st.spotCheck.tempC,
                                     progress = t.progress,
                                     statusText = "Temp ${t.tempture}°C (${t.progress}%)"
                                 )
                             )
+                        }
+                        val now = System.currentTimeMillis()
+                        if (validTemp && t.progress >= 80 && now - lastTempSpotSaveMs > 10_000L) {
+                            lastTempSpotSaveMs = now
+                            saveLiveTemperatureToCloud(t.tempture.toDouble(), t.temptureBase.toDouble())
                         }
                     }
                 })
@@ -1231,7 +1373,8 @@ class VeepooProbeManager(
         if (_state.value.isSyncing) return
 
         bleMutex.withLock {
-            _state.update { it.copy(isSyncing = true, syncStatus = "1/5 Upserting device...") }
+            _state.update { it.copy(isSyncing = true, syncStatus = "1/5 Reading Battery & Upserting device...") }
+            readBatterySuspend()
             val snap = _state.value
             val mac = snap.connectedMac
             val days = snap.watchDataDay
@@ -1250,7 +1393,7 @@ class VeepooProbeManager(
             }
 
             _state.update { it.copy(syncStatus = "2/5 Reading Health & Sleep...") }
-            val (healthList, sleepList) = readHealthAndSleepSuspend(mac, days)
+            val (healthList, sleepList, originTempList) = readHealthAndSleepSuspend(mac, days)
 
             _state.update { it.copy(syncStatus = "3/5 Reading HRV...") }
             val hrvList = readHrvSuspend(mac, days)
@@ -1259,7 +1402,10 @@ class VeepooProbeManager(
             val spo2List = readSpo2Suspend(mac, days)
 
             _state.update { it.copy(syncStatus = "5/5 Reading Skin Temp...") }
-            val tempList = readTemperatureSuspend(mac, days)
+            val dedicatedTempList = readTemperatureSuspend(mac, days)
+            val tempList = (originTempList + dedicatedTempList)
+                .filter { it.temperatureC in 25.0..43.0 || it.baseTemperatureC in 25.0..43.0 }
+                .distinctBy { it.recordedAt }
 
             _state.update { it.copy(syncStatus = "Auto-saving to Supabase Cloud...") }
             val hUp = supabase.upsertHealthSamples(healthList).getOrElse { -1 }
@@ -1355,9 +1501,13 @@ class VeepooProbeManager(
             }
         }
 
-    private suspend fun readHealthAndSleepSuspend(mac: String, days: Int): Pair<List<HealthSampleDto>, List<SleepSessionDto>> {
+    private suspend fun readHealthAndSleepSuspend(
+        mac: String,
+        days: Int
+    ): Triple<List<HealthSampleDto>, List<SleepSessionDto>, List<TemperatureSampleDto>> {
         val healthSamples = mutableListOf<HealthSampleDto>()
         val sleepSessions = mutableListOf<SleepSessionDto>()
+        val originTempSamples = mutableListOf<TemperatureSampleDto>()
         withTimeoutOrNull(90_000L) {
             suspendCancellableCoroutine<Unit> { cont ->
                 var originDone = false
@@ -1372,10 +1522,11 @@ class VeepooProbeManager(
                     }
                     override fun onOringinFiveMinuteDataChange(o: OriginData) {
                         val dateStr = o.date.orEmpty()
+                        val recordedAt = o.getmTime().toIsoTimestamp(dateStr)
                         healthSamples.add(
                             HealthSampleDto(
                                 deviceMac = mac,
-                                recordedAt = o.getmTime().toIsoTimestamp(dateStr),
+                                recordedAt = recordedAt,
                                 date = dateStr,
                                 heartRate = o.rateValue,
                                 steps = o.stepValue,
@@ -1388,6 +1539,19 @@ class VeepooProbeManager(
                                 wearState = o.wear
                             )
                         )
+                        val bodyTemp = o.temperature
+                        val baseTemp = o.baseTemperature
+                        if (bodyTemp in 25.0..43.0 || baseTemp in 25.0..43.0) {
+                            originTempSamples.add(
+                                TemperatureSampleDto(
+                                    deviceMac = mac,
+                                    recordedAt = recordedAt,
+                                    date = dateStr,
+                                    temperatureC = if (bodyTemp in 25.0..43.0) bodyTemp else baseTemp,
+                                    baseTemperatureC = if (baseTemp in 25.0..43.0) baseTemp else bodyTemp
+                                )
+                            )
+                        }
                     }
                     override fun onOringinHalfHourDataChange(halfHour: OriginHalfHourData) {}
                     override fun onReadOriginComplete() { originDone = true; tryFinish() }
@@ -1415,7 +1579,7 @@ class VeepooProbeManager(
                 }, days)
             }
         }
-        return healthSamples to sleepSessions
+        return Triple(healthSamples, sleepSessions, originTempSamples)
     }
 
     private suspend fun readHrvSuspend(mac: String, days: Int): List<HrvSampleDto> {
@@ -1479,6 +1643,11 @@ class VeepooProbeManager(
     }
 
     private suspend fun readTemperatureSuspend(mac: String, days: Int): List<TemperatureSampleDto> {
+        val sp = vp.vpDeviceSP
+        if (sp == null || !sp.isSupportReadTempture || sp.temperatureType == 5) {
+            log("Temp history uses 5-min OriginData (support=${sp?.isSupportReadTempture}, type=${sp?.temperatureType ?: -1})")
+            return emptyList()
+        }
         val list = mutableListOf<TemperatureSampleDto>()
         withTimeoutOrNull(30_000L) {
             suspendCancellableCoroutine<Unit> { cont ->
@@ -1488,14 +1657,16 @@ class VeepooProbeManager(
                         temptureDataList.orEmpty().forEach { t ->
                             val ts = t.getmTime().toIsoTimestamp("")
                             val dateStr = ts.take(10)
-                            if (t.tempture > 20f) {
+                            val validTemp = t.tempture in 25f..43f
+                            val validBase = t.baseTempture in 25f..43f
+                            if (validTemp || validBase) {
                                 list.add(
                                     TemperatureSampleDto(
                                         deviceMac = mac,
                                         recordedAt = ts,
                                         date = dateStr,
-                                        temperatureC = t.tempture.toDouble(),
-                                        baseTemperatureC = t.baseTempture.toDouble()
+                                        temperatureC = (if (validTemp) t.tempture else t.baseTempture).toDouble(),
+                                        baseTemperatureC = (if (validBase) t.baseTempture else t.tempture).toDouble()
                                     )
                                 )
                             }

@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,17 +35,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Analytics
-import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -74,26 +80,46 @@ import com.loopband.app.ble.BandBackgroundService
 import com.loopband.app.ble.ConnectionState
 import com.loopband.app.ble.ProbeUiState
 import com.loopband.app.ble.VeepooProbeManager
+import com.loopband.app.cloud.DailyJournalDto
 import com.loopband.app.ui.ActiveWorkoutDialog
+import com.loopband.app.ui.AddPastActivityDialog
+import com.loopband.app.ui.CoachAccent
+import com.loopband.app.ui.CoachTab
 import com.loopband.app.ui.CustomizeHomeDialog
 import com.loopband.app.ui.DeviceTab
+import com.loopband.app.ui.FuelNutritionDialog
+import com.loopband.app.ui.GuidedBreathworkDialog
 import com.loopband.app.ui.MinimizedWorkoutBanner
 import com.loopband.app.ui.OnDemandVitalsSheet
 import com.loopband.app.ui.OverviewTab
 import com.loopband.app.ui.QuickPlusBottomSheet
-import com.loopband.app.ui.SleepTab
+import com.loopband.app.ui.RecoveryDetailScreen
+import com.loopband.app.ui.RecoveryGreen
+import com.loopband.app.ui.RecoveryRed
+import com.loopband.app.ui.RecoveryYellow
+import com.loopband.app.ui.SleepDetailScreen
+import com.loopband.app.ui.StrainBlue
+import com.loopband.app.ui.StrainDetailScreen
 import com.loopband.app.ui.TrendsTab
-import com.loopband.app.ui.WhoopBg
-import com.loopband.app.ui.WhoopBorder
-import com.loopband.app.ui.WhoopCard
-import com.loopband.app.ui.WhoopCyan
-import com.loopband.app.ui.WhoopGreen
-import com.loopband.app.ui.WhoopRed
+import com.loopband.app.ui.WhoopCanvas
+import com.loopband.app.ui.WhoopHairline
+import com.loopband.app.ui.WhoopNumStyle
 import com.loopband.app.ui.WhoopSplashLoadingScreen
 import com.loopband.app.ui.WhoopSurface
-import com.loopband.app.ui.WhoopTextMuted
-import com.loopband.app.ui.WhoopYellow
+import com.loopband.app.ui.WhoopSurfaceElevated
+import com.loopband.app.ui.WhoopTextPrimary
+import com.loopband.app.ui.WhoopTextSecondary
 import com.loopband.app.ui.WorkoutLauncherDialog
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class DetailRoute {
+    NONE,
+    RECOVERY,
+    STRAIN,
+    SLEEP
+}
 
 class MainActivity : ComponentActivity() {
     private val probeManager: VeepooProbeManager
@@ -104,13 +130,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    background = WhoopBg,
-                    surface = WhoopCard,
-                    primary = WhoopGreen,
-                    secondary = WhoopCyan
+                    background = WhoopCanvas,
+                    surface = WhoopSurface,
+                    primary = RecoveryGreen,
+                    secondary = StrainBlue
                 )
             ) {
-                Surface(modifier = Modifier.fillMaxSize(), color = WhoopBg) {
+                Surface(modifier = Modifier.fillMaxSize(), color = WhoopCanvas) {
                     FitTrackerRoot(probeManager = probeManager)
                 }
             }
@@ -139,10 +165,19 @@ fun FitTrackerRoot(probeManager: VeepooProbeManager) {
 private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiState) {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
+    var detailRoute by remember { mutableStateOf(DetailRoute.NONE) }
+
     var showPlusSheet by remember { mutableStateOf(false) }
     var showWorkoutLauncher by remember { mutableStateOf(false) }
+    var showAddPastActivity by remember { mutableStateOf(false) }
+    var showNutritionDialog by remember { mutableStateOf(false) }
+    var showBreathworkDialog by remember { mutableStateOf(false) }
     var showSpotChecks by remember { mutableStateOf(false) }
     var showCustomizeWidgets by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = detailRoute != DetailRoute.NONE) {
+        detailRoute = DetailRoute.NONE
+    }
 
     val requiredPermissions = remember {
         buildList {
@@ -179,17 +214,35 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
         }
     }
 
-    val activeDay = state.analytics.history.firstOrNull { it.date == state.selectedDate }
-        ?: state.analytics.today
+    val history = state.analytics.history
+    val activeDay = history.firstOrNull { it.date == state.selectedDate } ?: state.analytics.today
+    val currentIdx = history.indexOfFirst { it.date == activeDay.date }.coerceAtLeast(0)
+    val canStepOlder = currentIdx < history.lastIndex
+    val canStepNewer = currentIdx > 0
+    val activeJournal = state.analytics.journalByDate[activeDay.date]
+        ?: DailyJournalDto(deviceMac = state.analytics.activeMac, date = activeDay.date)
 
     Scaffold(
-        containerColor = WhoopBg,
+        containerColor = WhoopCanvas,
         topBar = {
             Column {
                 WhoopTopHeader(
                     state = state,
-                    onTapStatusPill = { selectedTab = 3 }
+                    activeDate = activeDay.date,
+                    canStepOlder = canStepOlder,
+                    canStepNewer = canStepNewer,
+                    onStepOlder = {
+                        history.getOrNull(currentIdx + 1)?.let { probeManager.selectDate(it.date) }
+                    },
+                    onStepNewer = {
+                        history.getOrNull(currentIdx - 1)?.let { probeManager.selectDate(it.date) }
+                    },
+                    onTapStatusPill = {
+                        detailRoute = DetailRoute.NONE
+                        selectedTab = 3
+                    }
                 )
+                HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline)
                 if (state.activeWorkout.isActive && state.activeWorkout.isMinimized) {
                     MinimizedWorkoutBanner(
                         workout = state.activeWorkout,
@@ -199,123 +252,167 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
             }
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = WhoopSurface,
-                contentColor = Color.White
-            ) {
-                val navColors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = WhoopGreen,
-                    selectedTextColor = WhoopGreen,
-                    unselectedIconColor = WhoopTextMuted,
-                    unselectedTextColor = WhoopTextMuted,
-                    indicatorColor = Color(0xFF161E2B)
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.Dashboard, contentDescription = "Home") },
-                    label = { Text("Home", fontSize = 10.sp) },
-                    colors = navColors
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Bedtime, contentDescription = "Sleep") },
-                    label = { Text("Sleep", fontSize = 10.sp) },
-                    colors = navColors
-                )
-                // Signature Whoop center '+' Action Button
-                Box(
-                    modifier = Modifier.padding(vertical = 6.dp),
-                    contentAlignment = Alignment.Center
+            Column {
+                HorizontalDivider(thickness = 0.75.dp, color = WhoopHairline)
+                NavigationBar(
+                    containerColor = WhoopCanvas,
+                    contentColor = WhoopTextPrimary
                 ) {
-                    FloatingActionButton(
-                        onClick = { showPlusSheet = true },
-                        shape = CircleShape,
-                        containerColor = WhoopGreen,
-                        contentColor = Color.Black,
-                        elevation = FloatingActionButtonDefaults.elevation(0.dp),
-                        modifier = Modifier.size(46.dp)
+                    val navColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = WhoopTextPrimary,
+                        selectedTextColor = WhoopTextPrimary,
+                        unselectedIconColor = WhoopTextSecondary,
+                        unselectedTextColor = WhoopTextSecondary,
+                        indicatorColor = WhoopSurfaceElevated
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 0 && detailRoute == DetailRoute.NONE,
+                        onClick = {
+                            detailRoute = DetailRoute.NONE
+                            selectedTab = 0
+                        },
+                        icon = { Icon(Icons.Default.Dashboard, contentDescription = "Home") },
+                        label = { Text("Home", fontSize = 10.sp) },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1 && detailRoute == DetailRoute.NONE,
+                        onClick = {
+                            detailRoute = DetailRoute.NONE
+                            selectedTab = 1
+                        },
+                        icon = { Icon(Icons.Default.FavoriteBorder, contentDescription = "Health") },
+                        label = { Text("Health", fontSize = 10.sp) },
+                        colors = navColors
+                    )
+                    Box(
+                        modifier = Modifier.padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Add, contentDescription = "Quick Actions")
+                        FloatingActionButton(
+                            onClick = { showPlusSheet = true },
+                            shape = CircleShape,
+                            containerColor = WhoopSurfaceElevated,
+                            contentColor = WhoopTextPrimary,
+                            elevation = FloatingActionButtonDefaults.elevation(0.dp),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .border(0.75.dp, WhoopHairline, CircleShape)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Quick Actions")
+                        }
                     }
+                    NavigationBarItem(
+                        selected = selectedTab == 2 && detailRoute == DetailRoute.NONE,
+                        onClick = {
+                            detailRoute = DetailRoute.NONE
+                            selectedTab = 2
+                        },
+                        icon = { Icon(Icons.Default.AutoAwesome, contentDescription = "Coach") },
+                        label = { Text("Coach", fontSize = 10.sp) },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3 && detailRoute == DetailRoute.NONE,
+                        onClick = {
+                            detailRoute = DetailRoute.NONE
+                            selectedTab = 3
+                        },
+                        icon = { Icon(Icons.Default.Bluetooth, contentDescription = "Band") },
+                        label = { Text("Band", fontSize = 10.sp) },
+                        colors = navColors
+                    )
                 }
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Analytics, contentDescription = "Health") },
-                    label = { Text("Health", fontSize = 10.sp) },
-                    colors = navColors
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                    icon = { Icon(Icons.Default.Bluetooth, contentDescription = "Band") },
-                    label = { Text("Band", fontSize = 10.sp) },
-                    colors = navColors
-                )
             }
         }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(WhoopCanvas)
                 .padding(innerPadding)
         ) {
-            when (selectedTab) {
-                0 -> OverviewTab(
-                    state = state,
+            when (detailRoute) {
+                DetailRoute.RECOVERY -> RecoveryDetailScreen(
                     day = activeDay,
-                    onPullRefresh = { probeManager.pullToRefresh() },
-                    onSelectDate = { probeManager.selectDate(it) },
-                    onToggleLiveHr = { probeManager.toggleLiveHeartRate() },
-                    onSaveJournal = { probeManager.saveJournal(it) },
-                    onAddCustomTag = { probeManager.addCustomJournalTag(it) },
-                    onSaveNutrition = { probeManager.saveNutrition(it) },
-                    onDeleteWorkout = { probeManager.deleteWorkout(it) },
-                    onOpenCustomizeWidgets = { showCustomizeWidgets = true },
-                    onOpenQuickWorkout = { showWorkoutLauncher = true },
-                    onNavigateTab = { selectedTab = it }
+                    snapshot = state.analytics,
+                    onBack = { detailRoute = DetailRoute.NONE }
                 )
-                1 -> SleepTab(
-                    state = state,
+                DetailRoute.STRAIN -> StrainDetailScreen(
                     day = activeDay,
-                    planner = state.analytics.sleepPlanner,
-                    onPullRefresh = { probeManager.pullToRefresh() },
-                    onDeleteSleepSession = { probeManager.deleteSleepSession(it) },
+                    onBack = { detailRoute = DetailRoute.NONE },
+                    onStartWorkout = { probeManager.startWorkout(it) },
+                    onOpenAddPastActivity = { showAddPastActivity = true },
+                    onDeleteWorkout = { probeManager.deleteWorkout(it) }
+                )
+                DetailRoute.SLEEP -> SleepDetailScreen(
+                    uiState = state,
+                    day = activeDay,
+                    snapshot = state.analytics,
+                    onBack = { detailRoute = DetailRoute.NONE },
                     onAddAlarm = { h, m -> probeManager.addBandAlarm(h, m) },
                     onToggleAlarm = { probeManager.toggleBandAlarm(it) },
-                    onDeleteAlarm = { probeManager.deleteBandAlarm(it) }
+                    onDeleteAlarm = { probeManager.deleteBandAlarm(it) },
+                    onDeleteSleep = { probeManager.deleteSleepSession(it) }
                 )
-                2 -> TrendsTab(
-                    snapshot = state.analytics,
-                    day = activeDay,
-                    isRefreshing = state.isPullRefreshing || state.isSyncing,
-                    onPullRefresh = { probeManager.pullToRefresh() }
-                )
-                3 -> DeviceTab(
-                    state = state,
-                    hasPermissions = hasPermissions,
-                    onRequestScan = {
-                        if (hasPermissions) {
-                            if (state.isScanning) probeManager.stopScan() else probeManager.startScan()
-                        } else {
-                            permissionLauncher.launch(requiredPermissions)
-                        }
-                    },
-                    onConnectDevice = { mac, name -> probeManager.connect(mac, name) },
-                    onDisconnect = { probeManager.disconnect() },
-                    onEnableAllSensors = { probeManager.enableAllAutoMeasure() },
-                    onToggleSensor = { probeManager.toggleSensorSwitch(it) },
-                    onApplySpo2Window = { sh, sm, eh, em -> probeManager.applySpo2Window(sh, sm, eh, em) },
-                    onSaveBgConfig = { en, mins -> probeManager.saveBackgroundSyncConfig(en, mins) },
-                    onSyncAllToCloud = { probeManager.syncAllToCloud() },
-                    onRefreshCloud = { probeManager.loadCloudAnalytics() },
-                    onSaveCloudConfig = { url, key -> probeManager.saveCloudConfig(url, key) },
-                    onSaveProfile = { age, goal, wt -> probeManager.saveProfile(age, goal, wt) },
-                    onBuildExportJson = { probeManager.buildExportJson() },
-                    onClearLogs = { probeManager.clearLogs() }
-                )
+                DetailRoute.NONE -> when (selectedTab) {
+                    0 -> OverviewTab(
+                        uiState = state,
+                        day = activeDay,
+                        journal = activeJournal,
+                        onSelectSleep = { detailRoute = DetailRoute.SLEEP },
+                        onSelectRecovery = { detailRoute = DetailRoute.RECOVERY },
+                        onSelectStrain = { detailRoute = DetailRoute.STRAIN },
+                        onPullRefresh = { probeManager.pullToRefresh() },
+                        onStartWorkout = { probeManager.startWorkout(it) },
+                        onOpenAddPastActivity = { showAddPastActivity = true },
+                        onOpenNutrition = { showNutritionDialog = true },
+                        onOpenBreathwork = { showBreathworkDialog = true },
+                        onSaveJournal = { probeManager.saveJournal(it) },
+                        onAddCustomTag = { probeManager.addCustomJournalTag(it) },
+                        onDeleteSleep = { probeManager.deleteSleepSession(it) },
+                        onDeleteWorkout = { probeManager.deleteWorkout(it) },
+                        onOpenCustomize = { showCustomizeWidgets = true }
+                    )
+                    1 -> TrendsTab(
+                        snapshot = state.analytics,
+                        day = activeDay,
+                        liveHrBpm = state.liveHrBpm,
+                        isRefreshing = state.isPullRefreshing || state.isSyncing,
+                        onPullRefresh = { probeManager.pullToRefresh() },
+                        onOpenBreathwork = { showBreathworkDialog = true },
+                        onBuildExportJson = { probeManager.buildExportJson() }
+                    )
+                    2 -> CoachTab(
+                        snapshot = state.analytics,
+                        day = activeDay,
+                        isRefreshing = state.isPullRefreshing || state.isSyncing,
+                        onPullRefresh = { probeManager.pullToRefresh() }
+                    )
+                    3 -> DeviceTab(
+                        state = state,
+                        hasPermissions = hasPermissions,
+                        onRequestScan = {
+                            if (hasPermissions) {
+                                if (state.isScanning) probeManager.stopScan() else probeManager.startScan()
+                            } else {
+                                permissionLauncher.launch(requiredPermissions)
+                            }
+                        },
+                        onConnectDevice = { mac, name -> probeManager.connect(mac, name) },
+                        onDisconnect = { probeManager.disconnect() },
+                        onEnableAllSensors = { probeManager.enableAllAutoMeasure() },
+                        onToggleSensor = { probeManager.toggleSensorSwitch(it) },
+                        onApplySpo2Window = { sh, sm, eh, em -> probeManager.applySpo2Window(sh, sm, eh, em) },
+                        onSaveBgConfig = { en, mins -> probeManager.saveBackgroundSyncConfig(en, mins) },
+                        onSyncAllToCloud = { probeManager.syncAllToCloud() },
+                        onRefreshCloud = { probeManager.loadCloudAnalytics() },
+                        onSaveCloudConfig = { url, key -> probeManager.saveCloudConfig(url, key) },
+                        onSaveProfile = { age, goal, wt -> probeManager.saveProfile(age, goal, wt) },
+                        onBuildExportJson = { probeManager.buildExportJson() },
+                        onClearLogs = { probeManager.clearLogs() }
+                    )
+                }
             }
         }
     }
@@ -325,6 +422,9 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
             isConnected = state.connectionState == ConnectionState.CONNECTED,
             onDismiss = { showPlusSheet = false },
             onStartWorkoutPicker = { showWorkoutLauncher = true },
+            onOpenAddPastActivity = { showAddPastActivity = true },
+            onOpenNutrition = { showNutritionDialog = true },
+            onOpenBreathwork = { showBreathworkDialog = true },
             onOpenSpotChecks = { showSpotChecks = true },
             onVibrateBand = { probeManager.vibrateBand() },
             onCustomizeHome = { showCustomizeWidgets = true }
@@ -339,6 +439,27 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
                 probeManager.startWorkout(activity)
             }
         )
+    }
+
+    if (showAddPastActivity) {
+        AddPastActivityDialog(
+            onDismiss = { showAddPastActivity = false },
+            onSave = { type, dur, avgHr, notes ->
+                probeManager.logPastActivity(type, dur, avgHr, notes)
+            }
+        )
+    }
+
+    if (showNutritionDialog) {
+        FuelNutritionDialog(
+            current = activeDay.nutrition,
+            onSave = { probeManager.saveNutrition(it) },
+            onDismiss = { showNutritionDialog = false }
+        )
+    }
+
+    if (showBreathworkDialog) {
+        GuidedBreathworkDialog(onDismiss = { showBreathworkDialog = false })
     }
 
     if (state.activeWorkout.isActive && !state.activeWorkout.isMinimized) {
@@ -375,8 +496,8 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
                 LoopBandApp.clearLastCrash(context)
                 pendingCrashTrace = null
             },
-            containerColor = WhoopCard,
-            title = { Text("Previous Crash Log", color = WhoopRed, fontWeight = FontWeight.Bold) },
+            containerColor = WhoopSurface,
+            title = { Text("Previous Crash Log", color = RecoveryRed, fontWeight = FontWeight.Bold) },
             text = {
                 Column(modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
                     Text(trace, color = Color(0xFFCBD5E1), fontSize = 10.sp, fontFamily = FontFamily.Monospace)
@@ -391,7 +512,7 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
                         LoopBandApp.clearLastCrash(context)
                         pendingCrashTrace = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = WhoopCyan, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = StrainBlue, contentColor = Color.Black)
                 ) {
                     Text("Copy & Dismiss", fontWeight = FontWeight.Bold)
                 }
@@ -401,7 +522,7 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
                     LoopBandApp.clearLastCrash(context)
                     pendingCrashTrace = null
                 }) {
-                    Text("Dismiss", color = WhoopTextMuted)
+                    Text("Dismiss", color = WhoopTextSecondary)
                 }
             }
         )
@@ -411,65 +532,160 @@ private fun FitTrackerShell(probeManager: VeepooProbeManager, state: ProbeUiStat
 @Composable
 private fun WhoopTopHeader(
     state: ProbeUiState,
+    activeDate: String,
+    canStepOlder: Boolean,
+    canStepNewer: Boolean,
+    onStepOlder: () -> Unit,
+    onStepNewer: () -> Unit,
     onTapStatusPill: () -> Unit
 ) {
+    val dateLabel = remember(activeDate) { formatHeaderDate(activeDate) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(WhoopCanvas)
             .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(
-                text = "FIT TRACKER",
-                color = Color.White,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 3.sp
-            )
-            Text(
-                text = "by Zawad • ${if (state.isSyncing) state.syncStatus else "Last sync: ${state.lastSyncedLabel}"}",
-                color = WhoopTextMuted,
-                fontSize = 10.sp
-            )
+        // Left: [Z] Avatar + Streak Badge
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(WhoopSurfaceElevated)
+                    .border(0.75.dp, WhoopHairline, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Z", color = WhoopTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Black)
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(WhoopSurface)
+                    .border(0.75.dp, WhoopHairline, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "🔥 ${state.analytics.streakDays}d",
+                    color = RecoveryYellow,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = WhoopNumStyle
+                )
+            }
         }
 
+        // Center: < TODAY > Date Switcher
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(WhoopSurface)
+                .border(0.75.dp, WhoopHairline, RoundedCornerShape(12.dp))
+                .padding(horizontal = 2.dp, vertical = 1.dp)
+        ) {
+            IconButton(
+                onClick = onStepOlder,
+                enabled = canStepOlder,
+                modifier = Modifier.size(26.dp)
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                    contentDescription = "Previous Day",
+                    tint = if (canStepOlder) WhoopTextPrimary else WhoopHairline,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = dateLabel,
+                color = WhoopTextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp,
+                style = WhoopNumStyle,
+                modifier = Modifier.padding(horizontal = 6.dp)
+            )
+            IconButton(
+                onClick = onStepNewer,
+                enabled = canStepNewer,
+                modifier = Modifier.size(26.dp)
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Next Day",
+                    tint = if (canStepNewer) WhoopTextPrimary else WhoopHairline,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        // Right: Battery & Charging Status Pill
+        val isConnected = state.connectionState == ConnectionState.CONNECTED
         val dotColor = when (state.connectionState) {
-            ConnectionState.CONNECTED -> WhoopGreen
-            ConnectionState.CONNECTING, ConnectionState.VERIFYING -> WhoopYellow
-            ConnectionState.DISCONNECTED -> WhoopRed
+            ConnectionState.CONNECTED -> if (state.isCharging) RecoveryGreen else if ((state.batteryPercent ?: 100) <= 20) RecoveryYellow else RecoveryGreen
+            ConnectionState.CONNECTING, ConnectionState.VERIFYING -> RecoveryYellow
+            ConnectionState.DISCONNECTED -> RecoveryRed
         }
         val pillLabel = when (state.connectionState) {
-            ConnectionState.CONNECTED -> state.batteryPercent?.let { "E500 $it%" } ?: "E500 ON"
-            ConnectionState.CONNECTING -> "CONNECTING"
-            ConnectionState.VERIFYING -> "VERIFYING"
+            ConnectionState.CONNECTED -> state.batteryPercent?.let { "$it%" } ?: "ON"
+            ConnectionState.CONNECTING -> "SYNC"
+            ConnectionState.VERIFYING -> "INIT"
             ConnectionState.DISCONNECTED -> "OFFLINE"
         }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .background(WhoopCard)
-                .border(1.dp, WhoopBorder, RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(14.dp))
+                .background(WhoopSurface)
+                .border(
+                    0.75.dp,
+                    if (isConnected && state.isCharging) RecoveryGreen else WhoopHairline,
+                    RoundedCornerShape(14.dp)
+                )
                 .clickable { onTapStatusPill() }
-                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(dotColor)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
+            if (isConnected && state.isCharging) {
+                Icon(
+                    Icons.Default.Bolt,
+                    contentDescription = "Charging",
+                    tint = RecoveryGreen,
+                    modifier = Modifier.size(14.dp)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+            }
             Text(
                 text = pillLabel,
-                color = Color.White,
+                color = if (isConnected && state.isCharging) RecoveryGreen else WhoopTextPrimary,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                style = WhoopNumStyle
             )
         }
+    }
+}
+
+private fun formatHeaderDate(dateStr: String): String {
+    return try {
+        val parser = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val todayStr = parser.format(Date())
+        if (dateStr == todayStr) return "TODAY"
+        val parsed = parser.parse(dateStr) ?: return dateStr
+        SimpleDateFormat("MMM d", Locale.US).format(parsed).uppercase(Locale.US)
+    } catch (_: Exception) {
+        dateStr.ifBlank { "TODAY" }
     }
 }
