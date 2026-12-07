@@ -1,0 +1,2 @@
+-keep class com.veepoo.protocol.** { *; }
+-keep class com.inuker.bluetooth.** { *; }

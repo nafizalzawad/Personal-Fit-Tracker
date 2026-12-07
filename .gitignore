@@ -1,0 +1,20 @@
+# Local secrets & environment config
+local.properties
+
+# Cloned upstream SDK repo (libs are already copied to app/libs/)
+vendor/
+
+# Build & Gradle artifacts
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
